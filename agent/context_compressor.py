@@ -1050,6 +1050,7 @@ class ContextCompressor(ContextEngine):
         api_mode: str = "",
         abort_on_summary_failure: bool = False,
         max_tokens: int | None = None,
+        hard_context_cap_tokens: int | None = None,
     ):
         self.model = model
         self.base_url = base_url
@@ -1073,6 +1074,15 @@ class ContextCompressor(ContextEngine):
         # When False (default = historical behavior), insert a
         # deterministic "summary unavailable" handoff and drop the middle window.
         self.abort_on_summary_failure = abort_on_summary_failure
+        # Hard context ceiling: when the live prompt exceeds this AND the
+        # summarizer cannot shrink context (e.g. the auxiliary compression
+        # model 404s on low credits — the historical death-spiral), drop the
+        # oldest non-protected turns deterministically. No LLM call; guaranteed
+        # ceiling independent of summarizer health. Config:
+        # compression.hard_context_cap_tokens (0/None => disabled).
+        self.hard_context_cap_tokens = (
+            int(hard_context_cap_tokens) if hard_context_cap_tokens else 0
+        )
 
         self.context_length = get_model_context_length(
             model, base_url=base_url, api_key=api_key,
@@ -1315,8 +1325,61 @@ class ContextCompressor(ContextEngine):
         return True
 
     # ------------------------------------------------------------------
-    # Tool output pruning (cheap pre-pass, no LLM call)
+    # Hard context cap backstop (no LLM call)
     # ------------------------------------------------------------------
+
+    def apply_hard_context_cap(
+        self, messages: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Deterministically truncate context when the hard cap is breached.
+
+        Used as a backstop in ``compress_context`` when the prompt token count
+        exceeds ``hard_context_cap_tokens`` AND the summarizer could not shrink
+        it (auxiliary model failure / low-credit death-spiral). Drops the oldest
+        *non-protected* messages in pairs (assistant tool-call + the tool
+        results it produced) so the API never receives orphaned tool_result IDs.
+        Never drops the system prompt, the first ``protect_first_n`` exchange,
+        or the last ``protect_last_n`` messages.
+
+        Returns the (possibly shortened) message list. No-ops when the cap is
+        disabled or the messages already fit.
+        """
+        if not self.hard_context_cap_tokens:
+            return messages
+        rough = estimate_messages_tokens_rough(messages)
+        if rough <= self.hard_context_cap_tokens:
+            return messages
+
+        head = self._protect_head_size(messages)
+        tail_n = max(3, self.protect_last_n)
+        tail_start = max(head, len(messages) - tail_n)
+        # Indices eligible to be dropped: between protected head and protected tail.
+        drop_window = list(range(head, tail_start))
+        if not drop_window:
+            # Nothing droppable — everything is protected. Return as-is rather
+            # than risk orphaning tool results.
+            if not self.quiet_mode:
+                logger.warning(
+                    "hard_context_cap: prompt ~%d tokens exceeds cap %d but all "
+                    "messages are protected (head=%d, tail=%d). Cannot truncate "
+                    "without losing protected context.",
+                    rough, self.hard_context_cap_tokens, head, tail_n,
+                )
+            return messages
+
+        max_drop = len(drop_window) // 2 * 2  # drop in assistant+tool pairs
+        # Start dropping from the oldest eligible index.
+        drop_set = set(drop_window[:max_drop])
+        kept = [m for i, m in enumerate(messages) if i not in drop_set]
+        if kept != messages:
+            if not self.quiet_mode:
+                logger.warning(
+                    "hard_context_cap: prompt ~%d tokens exceeded cap %d — "
+                    "dropped %d oldest non-protected messages to enforce ceiling.",
+                    rough, self.hard_context_cap_tokens,
+                    len(messages) - len(kept),
+                )
+        return kept
 
     def _prune_old_tool_results(
         self, messages: List[Dict[str, Any]], protect_tail_count: int,

@@ -996,6 +996,14 @@ def compress_context(
             agent.session_id or "none", _pre_msg_count, len(compressed),
             f"{_compressed_est:,}",
         )
+        # ── Hard context cap backstop ──
+        # If the summarizer couldn't shrink enough (aux model 404 on low
+        # credits — the historical death-spiral), enforce the configured
+        # hard_context_cap_tokens by deterministically dropping the oldest
+        # non-protected turns. No LLM call; guaranteed ceiling.
+        _hcc = getattr(agent.context_compressor, "hard_context_cap_tokens", 0)
+        if _hcc:
+            compressed = agent.context_compressor.apply_hard_context_cap(compressed)
         return compressed, new_system_prompt
     finally:
         # Release the lock on the OLD session_id only AFTER rotation completed

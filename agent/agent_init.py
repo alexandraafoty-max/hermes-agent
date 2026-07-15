@@ -1482,6 +1482,31 @@ def init_agent(
     # single turn; the runtime already executes such batches concurrently.
     agent._parallel_tool_call_guidance = bool(_agent_section.get("parallel_tool_call_guidance", True))
 
+    # ── Session-wide API-call ceiling (death-spiral hard stop) ──
+    # agent.max_api_calls is an absolute session ceiling, independent of
+    # max_iterations (which bounds a single turn's tool iterations). A
+    # long-lived agent can run 200+ API calls across many turns; this cap
+    # hard-stops the runaway loop that drove the historical $52 session.
+    # Read from agent.max_api_calls in config.yaml. 0/None => disabled.
+    _max_api_calls_raw = _agent_section.get("max_api_calls", 0)
+    try:
+        _max_api_calls = int(_max_api_calls_raw) if _max_api_calls_raw else 0
+    except (TypeError, ValueError):
+        _max_api_calls = 0
+    agent.max_api_calls = _max_api_calls
+    from agent.iteration_budget import ApiCallBudget
+    agent.api_call_budget = ApiCallBudget(_max_api_calls)
+
+    # ── Session-wide cost ceiling (USD hard stop) ──
+    # agent.max_session_cost_usd hard-stops a session once cumulative
+    # estimated spend crosses it (clear notice + single grace call, reusing
+    # the budget_exhausted exit path). 0/None => disabled.
+    _max_cost_raw = _agent_section.get("max_session_cost_usd", 0)
+    try:
+        agent.max_session_cost_usd = float(_max_cost_raw) if _max_cost_raw else 0.0
+    except (TypeError, ValueError):
+        agent.max_session_cost_usd = 0.0
+
     # Local Python toolchain probe toggle.  Default True.  When False,
     # the probe is skipped entirely (no subprocess calls, no system-prompt
     # line).  Useful for users on exotic setups where the probe heuristics
@@ -1533,6 +1558,15 @@ def init_agent(
     if not isinstance(_compression_cfg, dict):
         _compression_cfg = {}
     compression_threshold = float(_compression_cfg.get("threshold", 0.50))
+    # Hard context ceiling — the death-spiral backstop. When the live prompt
+    # exceeds this AND the summarizer can't shrink it (aux model 404 on low
+    # credits), apply_hard_context_cap() drops the oldest non-protected turns
+    # deterministically. 0/None => disabled (legacy behaviour).
+    _hard_context_cap_raw = _compression_cfg.get("hard_context_cap_tokens", 0)
+    try:
+        hard_context_cap_tokens = int(_hard_context_cap_raw) if _hard_context_cap_raw else 0
+    except (TypeError, ValueError):
+        hard_context_cap_tokens = 0
     # Per-model/route compaction-threshold override. Codex gpt-5.4 / gpt-5.5
     # raise to 85% (the Codex backend caps both families at 272K, so the
     # default 50% would compact at ~136K — half the usable context). Gated by
@@ -1855,6 +1889,7 @@ def init_agent(
             api_mode=agent.api_mode,
             abort_on_summary_failure=compression_abort_on_summary_failure,
             max_tokens=agent.max_tokens,
+            hard_context_cap_tokens=hard_context_cap_tokens,
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):

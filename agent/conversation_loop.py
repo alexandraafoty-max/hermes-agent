@@ -667,7 +667,38 @@ def run_conversation(
                 agent._safe_print(f"\n⚠️  Iteration budget exhausted ({agent.iteration_budget.used}/{agent.iteration_budget.max_total} iterations used)")
             break
 
-        # Fire step_callback for gateway hooks (agent:step event)
+        # ── Session-wide API-call ceiling (death-spiral hard stop) ──
+        # Independent of max_iterations: a long-lived agent can accumulate
+        # hundreds of API calls across many turns. This is the primary guard
+        # against a runaway agent loop. On breach, reuse the budget_exhausted
+        # exit path (clear notice + single grace call already handled above).
+        if getattr(agent, "api_call_budget", None):
+            if not agent.api_call_budget.consume():
+                _turn_exit_reason = "budget_exhausted"
+                if not agent.quiet_mode:
+                    agent._safe_print(
+                        f"\n⚠️  Session API-call ceiling hit "
+                        f"({agent.api_call_budget.used}/{agent.api_call_budget.max_total}). "
+                        f"Stopping to prevent runaway spend."
+                    )
+                break
+
+        # ── Session-wide cost ceiling (USD hard stop) ──
+        # Hard-stop once cumulative *estimated* spend crosses the configured
+        # ceiling. Estimated cost is the only per-call figure Hermes records
+        # today; this is a deliberate, conservative guard.
+        _max_cost = getattr(agent, "max_session_cost_usd", 0) or 0
+        if _max_cost and getattr(agent, "session_estimated_cost_usd", 0) >= _max_cost:
+            _turn_exit_reason = "budget_exhausted"
+            if not agent.quiet_mode:
+                agent._safe_print(
+                    f"\n⚠️  Session cost ceiling hit "
+                    f"(${agent.session_estimated_cost_usd:.2f} >= ${_max_cost:.2f}). "
+                    f"Stopping to prevent runaway spend."
+                )
+            break
+
+
         if agent.step_callback is not None:
             try:
                 prev_tools = []
